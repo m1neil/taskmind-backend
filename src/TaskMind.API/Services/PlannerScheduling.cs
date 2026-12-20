@@ -17,9 +17,9 @@ public class PlannerScheduling(ApplicationDbContext db, ICurrentUserService user
 {
     public record Request(DateOnly Date, string TimeZone, string Instruction);
     public record Meeting(string Title, DateOnly Date, int Start, int End);
-    public record Intent(string Kind, string? TaskTitle, DateOnly? TargetDate, int? Start, Meeting? Meeting, string? Message);
-    public record Slot(Guid TaskId, string Title, DateTime Version, DateOnly Date, int Start, int End);
-    public record Proposal(string TimeZone, Slot? Slot, Meeting? Meeting);
+    public record Intent(string Kind, string? TaskTitle, DateOnly? TargetDate, int? Start, Meeting? Meeting, string? Message, bool ShiftOthers=false);
+    public record Slot(Guid TaskId, string Title, DateTime Version, DateOnly Date, int Start, int End, int? PreviousStart=null);
+    public record Proposal(string TimeZone, Slot? Slot, Meeting? Meeting, List<Slot>? Shifted=null);
     public record Batch(DateOnly Source, DateOnly? Target, List<Slot> Slots, string? Mode=null);
     public record Blocked(string Title,int Minutes);
     public record CapacityConflict(DateOnly Source,DateOnly Target,int Fit,int Total,int LargestFreeMinutes,List<Blocked> Blocked);
@@ -96,7 +96,7 @@ public class PlannerScheduling(ApplicationDbContext db, ICurrentUserService user
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static int Minute(TimeOnly time) => time.Hour * 60 + time.Minute;
     private static TimeOnly Clock(int minute) => new(minute / 60, minute % 60);
-    public record PreviewResult(string Outcome, string? Summary = null, Proposal? Proposal = null);
+    public record PreviewResult(string Outcome, string? Summary = null, Proposal? Proposal = null, Proposal? Alternative=null);
     private static PreviewResult Explain(string text) => new("clarify", text);
     public sealed class Failure(int status) : Exception { public int Status => status; }
 
@@ -109,6 +109,13 @@ public class PlannerScheduling(ApplicationDbContext db, ICurrentUserService user
             .Select(t => new { t.Id, t.Title, t.PlannedDate, t.PlannedStart, t.DueAt, t.EstimatedTimeMinutes, t.UpdatedAt }).ToListAsync(ct);
         var snapshot = await snapshots.BuildAsync(user.UserId, request.Date, request.TimeZone, ct);
         if (snapshot.IsFailure) throw new Failure(400);
+        var exact = ExactMoveRequest.Parse(request.Instruction, tasks.Select(t => t.Title),
+            snapshot.Value.WorkingStartMinute, snapshot.Value.WorkingEndMinute);
+        if (exact != null) {
+            if (exact.Minute == null) return Explain("Please repeat the move with a 24-hour time or AM/PM.");
+            return await Resolve(request.Date, request.TimeZone, zone,
+                new("schedule",exact.Title,request.Date,exact.Minute,null,null),ct);
+        }
         var schedule = planner.Compute(snapshot.Value, DateTimeOffset.UtcNow);
         var context = JsonSerializer.Serialize(new { selectedDate = request.Date, tomorrow = request.Date.AddDays(1),
             workStart = snapshot.Value.WorkingStartMinute, workEnd = snapshot.Value.WorkingEndMinute,
@@ -119,6 +126,7 @@ public class PlannerScheduling(ApplicationDbContext db, ICurrentUserService user
             targetDate:"YYYY-MM-DD"|null,start:integer|null,meeting:{title:string,date:"YYYY-MM-DD",start:integer,end:integer}|null,message:string|null}.
             Times are local minutes after midnight; dates are relative to selectedDate. Search all supplied unfinished tasks across dates by name.
             Copy the matching title exactly. Do not substitute a different task. If absent or ambiguous ask a short clarification in the user's language.
+            Include shiftOthers:true only when the user explicitly asks to push other tasks later. This is one schedule request for the named primary task.
             Use currentBlocks for references like "my 3 pm task". Preserve explicitly requested dates and times. For tomorrow without an exact time set start:null.
             A newly mentioned definite meeting/unavailability with known times is a fixed calendar event. Never invent an event or times.
             A meeting alone can have taskTitle:null. For a 3 to 4 meeting in daytime working hours interpret as 15:00–16:00 when context supports it;
@@ -152,24 +160,69 @@ public class PlannerScheduling(ApplicationDbContext db, ICurrentUserService user
             if (conflicts.Any(t => match.All(m => m.Id != t.Id))) return Explain("More than one fixed commitment needs to move. Choose another meeting time.");
         }
         Slot? slot = null;
+        string? summary = null;
         if (match.Count == 1) {
             var t = match[0];
             var date = intent.TargetDate ?? meeting?.Date ?? selectedDate;
             if (date < today) return Explain("Choose today or a future date.");
             var minutes = t.EstimatedTimeMinutes ?? 30;
             var windows = await Available(date, t.Id, zone, meeting, ct);
+            // Available protects fixed bookings. Also reserve the other suggested
+            // tasks and breaks so the proposed move fits the visible day plan.
+            var day = await snapshots.BuildAsync(user.UserId, date, zoneId, ct);
+            if (day.IsFailure) throw new Failure(400);
+            var dayPlan = planner.Compute(day.Value, DateTimeOffset.UtcNow);
+            var blocks = dayPlan.Blocks;
+            foreach (var b in blocks.Where(b => b.Kind != PlanBlockKind.Task || b.SourceId != t.Id)) {
+                windows = windows.SelectMany(w => new[] {
+                    new Window(w.Start, Math.Min(w.End, b.StartMinute)),
+                    new Window(Math.Max(w.Start, b.EndMinute), w.End)
+                }).Where(w => w.End > w.Start).ToList();
+            }
             int? start = intent.Start;
             if (start == null) {
                 var after = meeting?.Date == date ? meeting.End : 0;
                 start = windows.Select(w => (int?)Math.Max(w.Start, after)).FirstOrDefault(s => s.HasValue &&
                     windows.Any(w => w.Start <= s && (long)s + minutes <= w.End));
             }
-            if (start is not (>= 0 and < 1440) || !windows.Any(w => start >= w.Start && (long)start + minutes <= w.End))
-                return Explain($"No {minutes}-minute slot fits at the requested time on {date:yyyy-MM-dd}. Choose another time or day.");
+            if (start is not (>= 0 and < 1440) || !windows.Any(w => start >= w.Start && (long)start + minutes <= w.End)) {
+                var requested = start;
+                Proposal? cascade = null;
+                string? reason = null;
+                if (requested is >= 0 and < 1440) {
+                    if (meeting == null) {
+                        var placement = CascadePlacement.Find(dayPlan, t.Id, requested.Value, minutes);
+                        reason = placement.Reason;
+                        if (placement.Moves.Count > 0) {
+                            var byId = tasks.ToDictionary(row => row.Id);
+                            var shifts = placement.Moves.Select(move => {
+                                var other = byId[move.Id];
+                                return new Slot(other.Id, other.Title, other.UpdatedAt, date, move.Start, move.End, move.PreviousStart);
+                            }).ToList();
+                            cascade = new(zoneId, new(t.Id,t.Title,t.UpdatedAt,date,requested.Value,requested.Value+minutes), null, shifts);
+                        }
+                    }
+                    start = windows.Where(w => w.End - w.Start >= minutes)
+                        .Select(w => Math.Clamp(requested.Value, w.Start, w.End - minutes))
+                        .Where(s => !blocks.Any(b => b.Kind == PlanBlockKind.Task && b.SourceId == t.Id && b.StartMinute == s))
+                        .OrderBy(s => s < requested.Value).ThenBy(s => Math.Abs(s - requested.Value))
+                        .Select(s => (int?)s).FirstOrDefault();
+                } else start = null;
+                if (cascade != null) {
+                    var alternative = !intent.ShiftOthers && start is int free
+                        ? new Proposal(zoneId, new(t.Id,t.Title,t.UpdatedAt,date,free,free+minutes), null) : null;
+                    return new("schedule", alternative == null
+                        ? "Review the changes to keep the requested time."
+                        : "Keep the requested time by shifting tasks, or choose a free slot.", cascade, alternative);
+                }
+                if (start == null)
+                    return Explain($"{reason} No alternative {minutes}-minute slot fits on {date:yyyy-MM-dd}. Choose another day.".Trim());
+                summary = $"{reason ?? $"{Clock(requested!.Value):HH:mm} is unavailable."} Suggested time for “{t.Title}”: {Clock(start.Value):HH:mm}–{Clock(start.Value + minutes):HH:mm} on {date:yyyy-MM-dd}.";
+            }
             slot = new(t.Id, t.Title, t.UpdatedAt, date, start.Value, start.Value + minutes);
         }
         if (slot == null && meeting == null) return Explain("Which task would you like to move?");
-        return new("schedule", Proposal:new Proposal(zoneId, slot, meeting));
+        return new("schedule", summary, new Proposal(zoneId, slot, meeting));
     }
 
     private static bool Valid(Meeting m) => !string.IsNullOrWhiteSpace(m.Title) && m.Title.Length <= 200 &&
@@ -205,6 +258,20 @@ public class PlannerScheduling(ApplicationDbContext db, ICurrentUserService user
         if (!TimeZoneResolver.TryResolve(proposal.TimeZone, out var zone, out _) || (proposal.Slot == null && proposal.Meeting == null)) throw new Failure(400);
         var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, zone).DateTime);
         await using var tx = db.Database.CurrentTransaction == null ? await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct) : null;
+        if (proposal.Shifted != null) {
+            if (proposal.Slot is not {} primary || proposal.Meeting != null || proposal.Shifted.Count == 0) throw new Failure(400);
+            var fresh = await Resolve(primary.Date,proposal.TimeZone,zone,
+                new("schedule",primary.Title,primary.Date,primary.Start,null,null,true),ct);
+            if (fresh.Proposal?.Slot != primary || fresh.Proposal.Shifted == null ||
+                !fresh.Proposal.Shifted.SequenceEqual(proposal.Shifted)) throw new Failure(409);
+            var moves = proposal.Shifted.Prepend(primary).ToList();
+            var ids = moves.Select(s => s.TaskId).ToArray();
+            var rows = await db.Tasks.Where(t => t.UserId == user.UserId && ids.Contains(t.Id)).ToDictionaryAsync(t => t.Id,ct);
+            foreach (var move in moves) rows[move.TaskId].Schedule(move.Date,Clock(move.Start));
+            await db.SaveChangesAsync(ct);
+            if (tx != null) await tx.CommitAsync(ct);
+            return null;
+        }
         Guid? eventId = null;
         if (proposal.Meeting is {} m) {
             if (!Valid(m) || m.Date < today) throw new Failure(400);

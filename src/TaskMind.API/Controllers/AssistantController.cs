@@ -34,7 +34,7 @@ public class AssistantController(ApplicationDbContext db, ICurrentUserService us
     private record Answer(string Text, Draft[]? Actions);
     private record Card(string Title, DateOnly? Date, int? Minutes = null, string? Priority = null,
         int? Start = null, int? End = null, bool AllDay = false, Schedule.Proposal? Schedule = null, string? From = null, Schedule.Batch? Batch = null,
-        Schedule.CapacityConflict? Conflict=null,List<Schedule.Batch>? Options=null,Schedule.Receipt? Receipt=null,bool Estimated=false,string? SourceKey=null, SubtaskDraft[]? Subtasks = null, Guid? ExistingTaskId = null,string? TaskStatus=null);
+        Schedule.CapacityConflict? Conflict=null,List<Schedule.Batch>? Options=null,Schedule.Receipt? Receipt=null,bool Estimated=false,string? SourceKey=null, SubtaskDraft[]? Subtasks = null, Guid? ExistingTaskId = null,string? TaskStatus=null, Schedule.Proposal? Alternative=null);
     private record Assessment(string Title,string Priority,int? Minutes,string? Question);
     public record TaskPreview(string Title,string? Description,int? Minutes);
     private record RefinedDraft(string Title,int? Minutes,string? Assumption);
@@ -199,6 +199,7 @@ public class AssistantController(ApplicationDbContext db, ICurrentUserService us
             For each proposed subtask also supply minutes (estimated active work, 1–1440) and priority ("High", "Medium", or "Low").
             {"kind":"event","title":"...","date":"YYYY-MM-DD","start":minutes after midnight,"end":minutes after midnight,"allDay":false}
             {"kind":"move","move":{"kind":"schedule","taskTitle":"exact existing title","targetDate":"YYYY-MM-DD","start":minute or null,"meeting":null}}
+            To move a named task and shift the other tasks later, emit ONE move with shiftOthers:true inside move.
             For "free up today", "полностью освободи сегодняшний день", or "move all tasks from a day", return exactly ONE
             {"kind":"moveAll","sourceDate":"YYYY-MM-DD","date":null}. Do NOT enumerate tasks, pick times, or decide capacity.
             Set date to a specific destination ONLY when explicitly requested. Otherwise leave it null, so the server can use multiple days.
@@ -280,9 +281,10 @@ public class AssistantController(ApplicationDbContext db, ICurrentUserService us
             } else if (draft?.Kind == "move" && draft.Move?.Kind == "schedule") {
                 var resolved = await scheduling.Resolve(date,input.TimeZone,zone,draft.Move,ct);
                 if (resolved.Proposal is not {} p) { turn.Reply = resolved.Summary ?? "Please clarify the task or time."; continue; }
+                if (resolved.Summary is {} suggestion) turn.Reply = suggestion;
                 var old = tasks.FirstOrDefault(t=>t.Title == p.Slot?.Title);
                 var from = old?.PlannedDate is {} d ? $"{d:yyyy-MM-dd} {old.PlannedStart:HH\\:mm}" : null;
-                card = new(p.Slot?.Title ?? p.Meeting!.Title,p.Slot?.Date ?? p.Meeting!.Date,Start:p.Slot?.Start,End:p.Slot?.End,Schedule:p,From:from);
+                card = new(p.Slot?.Title ?? p.Meeting!.Title,p.Slot?.Date ?? p.Meeting!.Date,Start:p.Slot?.Start,End:p.Slot?.End,Schedule:p,From:from,Alternative:resolved.Alternative);
             } else if (draft?.Kind == "delete_task") {
                 var title=draft.Title?.Trim().ToLowerInvariant();
                 var matches=await db.Tasks.Where(t=>t.UserId==user.UserId && t.Title.Trim().ToLower()==title)
@@ -369,8 +371,13 @@ public class AssistantController(ApplicationDbContext db, ICurrentUserService us
                         ? $"Перенесено задач: {receipt.Moved}. На {receipt.Source:yyyy-MM-dd} осталось задач: {receipt.RemainingTasks}, событий: {receipt.Events.Length}."
                         : $"Moved {receipt.Moved} tasks. Remaining on {receipt.Source:yyyy-MM-dd}: {receipt.RemainingTasks} tasks and {receipt.Events.Length} calendar events.";
                 } else if (a.Kind=="move") {
-                    a.EventId=await scheduling.Apply(c.Schedule!,ct);
-                    a.TaskId=c.Schedule!.Slot?.TaskId;
+                    var chosen=c.Alternative==null ? c.Schedule : input.Option switch {
+                        "cascade"=>c.Schedule, "free"=>c.Alternative, _=>null
+                    };
+                    if(chosen==null) return BadRequest();
+                    a.EventId=await scheduling.Apply(chosen,ct);
+                    a.TaskId=chosen.Slot?.TaskId;
+                    a.Payload=JsonSerializer.Serialize(c with {Schedule=chosen,Alternative=null,Start=chosen.Slot?.Start,End=chosen.Slot?.End},Json);
                 } else if (a.Kind=="delete_task") {
                     if(c.ExistingTaskId is not {} target || !await db.Tasks.AnyAsync(t=>
                         t.Id==target && t.UserId==user.UserId && t.Title==c.Title,ct)) return Conflict();
