@@ -41,6 +41,7 @@ public class TaskBreakdownController(IAiClient ai, ILogger<TaskBreakdownControll
             logger.LogWarning(ex, "AI generation failed for task breakdown");
             return ex.Kind switch {
                 AiErrorKind.Timeout => Problem(statusCode: 504, detail: "Generating subtasks timed out. Try again."),
+                AiErrorKind.RateLimited => Problem(statusCode: 429, detail: "The AI provider's quota has been reached. Try again later."),
                 AiErrorKind.Unavailable => Problem(statusCode: 503, detail: "The AI provider is temporarily unavailable. Try again shortly."),
                 _ => Problem(statusCode: 502, detail: "The AI provider could not return a usable plan. Try generating again.")
             };

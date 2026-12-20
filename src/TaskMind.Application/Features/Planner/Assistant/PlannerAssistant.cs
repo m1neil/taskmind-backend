@@ -200,6 +200,7 @@ public sealed class PlannerAssistant
     {
         AiErrorKind.Unavailable => Error.AiUnavailable(),
         AiErrorKind.Timeout => Error.AiTimeout(),
+        AiErrorKind.RateLimited => Error.RateLimited(),
         AiErrorKind.ProviderError => Error.AiProviderError(),
         AiErrorKind.InvalidResponse => Error.InvalidAiResponse(),
         _ => Error.AiProviderError()

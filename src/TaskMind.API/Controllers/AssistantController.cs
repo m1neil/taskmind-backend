@@ -492,6 +492,6 @@ public class AssistantController(ApplicationDbContext db, ICurrentUserService us
                 minutes is null or <1 or >1440) return StatusCode(502);
             return Ok(new {title=proposal.Title.Trim(),minutes,proposal.Assumption});
         } catch(JsonException){return StatusCode(502);}
-        catch(AiClientException ex){return StatusCode(ex.Kind==AiErrorKind.Timeout?504:ex.Kind==AiErrorKind.Unavailable?503:502);}
+        catch(AiClientException ex){return StatusCode(ex.Kind==AiErrorKind.RateLimited?429:ex.Kind==AiErrorKind.Timeout?504:ex.Kind==AiErrorKind.Unavailable?503:502);}
     }
 }

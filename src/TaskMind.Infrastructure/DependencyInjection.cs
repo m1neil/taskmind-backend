@@ -77,7 +77,7 @@ public static class DependencyInjection
                 options.TimeoutSeconds = int.TryParse(configuration["AI:Gemini:TimeoutSeconds"], out var timeout) ? timeout : 30;
             });
             services.AddHttpClient<GeminiAiClient>();
-            services.AddHttpClient<IAiClient, ChatFallbackAiClient>(client => client.Timeout = TimeSpan.FromSeconds(60));
+            services.AddHttpClient<IAiClient, DeepSeekFallbackAiClient>(client => client.Timeout = TimeSpan.FromSeconds(60));
         }
         else
         {

@@ -107,11 +107,14 @@ public sealed class GeminiAiClient : IAiClient
         catch (HttpRequestException exception)
         {
             _logger.LogWarning(exception, "Gemini HTTP request failed. CorrelationId={CorrelationId}", request.CorrelationId);
-            throw new AiClientException(AiErrorKind.ProviderError, "The Gemini provider failed.", exception);
+            throw new AiClientException(AiErrorKind.Unavailable, "The Gemini provider could not be reached.", exception);
         }
 
         using var completedResponse = response;
-        if (request.Kind == AiRequestKind.TaskBreakdown && response.StatusCode == HttpStatusCode.ServiceUnavailable)
+        if (response.StatusCode is HttpStatusCode.RequestTimeout or HttpStatusCode.GatewayTimeout)
+            throw new AiClientException(AiErrorKind.Timeout, "The Gemini request timed out.");
+
+        if ((int)response.StatusCode >= 500)
             throw new AiClientException(AiErrorKind.Unavailable, "Gemini is temporarily unavailable.");
 
         if (response.StatusCode == HttpStatusCode.TooManyRequests)

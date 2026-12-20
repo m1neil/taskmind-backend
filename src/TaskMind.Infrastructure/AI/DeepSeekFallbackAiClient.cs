@@ -7,8 +7,7 @@ using TaskMind.Application.Features.Planner.Abstractions;
 
 namespace TaskMind.Infrastructure.AI;
 
-// Keep the primary provider for every workflow except a rate-limited chat completion.
-public sealed class ChatFallbackAiClient(GeminiAiClient primary, HttpClient http, IConfiguration config) : IAiClient
+public sealed class DeepSeekFallbackAiClient(GeminiAiClient primary, HttpClient http, IConfiguration config) : IAiClient
 {
     public string ProviderName => primary.ProviderName;
     public string ModelName => primary.ModelName;
@@ -18,8 +17,8 @@ public sealed class ChatFallbackAiClient(GeminiAiClient primary, HttpClient http
     {
         var key = config["AI:DeepSeek:ApiKey"];
         try { return await primary.CompleteJsonAsync(request, ct); }
-        catch (AiClientException ex) when (ex.Kind == AiErrorKind.RateLimited &&
-            request.Kind == AiRequestKind.Chat && !string.IsNullOrWhiteSpace(key)) { }
+        catch (AiClientException ex) when (primary.IsConfigured && !string.IsNullOrWhiteSpace(key) &&
+            ex.Kind is AiErrorKind.RateLimited or AiErrorKind.Timeout or AiErrorKind.Unavailable) { }
 
         ct.ThrowIfCancellationRequested();
         using var message = new HttpRequestMessage(HttpMethod.Post, "https://api.deepseek.com/chat/completions");
