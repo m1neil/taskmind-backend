@@ -130,7 +130,7 @@ public class PlannerScheduling(ApplicationDbContext db, ICurrentUserService user
             var result = await ai.CompleteJsonAsync(new(AiRequestKind.Suggestion, prompt, context, context, null), ct);
             intent = JsonSerializer.Deserialize<Intent>(result.Text, Json);
         } catch (AiClientException ex) {
-            throw new Failure(ex.Kind == AiErrorKind.Timeout ? 504 : ex.Kind == AiErrorKind.Unavailable ? 503 : 502);
+            throw new Failure(ex.Kind == AiErrorKind.RateLimited ? 429 : ex.Kind == AiErrorKind.Timeout ? 504 : ex.Kind == AiErrorKind.Unavailable ? 503 : 502);
         } catch (JsonException) { throw new Failure(502); }
         return await Resolve(request.Date, request.TimeZone, zone, intent, ct);
     }

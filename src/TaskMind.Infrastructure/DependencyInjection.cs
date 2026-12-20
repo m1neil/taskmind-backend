@@ -70,11 +70,14 @@ public static class DependencyInjection
             {
                 options.ApiKey = configuration["AI:Gemini:ApiKey"];
                 options.Model = configuration["AI:Gemini:Model"];
+                options.TaskBreakdownModel = configuration["AI:Gemini:TaskBreakdownModel"];
+                options.ChatModel = configuration["AI:Gemini:ChatModel"];
                 options.Temperature = double.TryParse(configuration["AI:Gemini:Temperature"], out var temp) ? temp : 0.3;
                 options.MaxOutputTokens = int.TryParse(configuration["AI:Gemini:MaxOutputTokens"], out var max) ? max : 2048;
                 options.TimeoutSeconds = int.TryParse(configuration["AI:Gemini:TimeoutSeconds"], out var timeout) ? timeout : 30;
             });
-            services.AddHttpClient<IAiClient, GeminiAiClient>();
+            services.AddHttpClient<GeminiAiClient>();
+            services.AddHttpClient<IAiClient, ChatFallbackAiClient>(client => client.Timeout = TimeSpan.FromSeconds(60));
         }
         else
         {

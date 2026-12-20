@@ -4,7 +4,8 @@ public enum AiRequestKind
 {
     Analysis = 0,
     Suggestion = 1,
-    TaskBreakdown = 2
+    TaskBreakdown = 2,
+    Chat = 3
 }
 
 public sealed record AiRequest(
@@ -29,7 +30,8 @@ public enum AiErrorKind
     Unavailable = 0,
     Timeout = 1,
     ProviderError = 2,
-    InvalidResponse = 3
+    InvalidResponse = 3,
+    RateLimited = 4
 }
 
 public sealed class AiClientException : Exception

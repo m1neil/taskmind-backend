@@ -13,6 +13,7 @@ using TaskMind.Application.Features.Planner.Abstractions;
 using TaskMind.Application.Features.Planner.Services;
 using TaskMind.Application.Features.Tasks.Commands.CreateTask;
 using TaskMind.Application.Features.Tasks.Commands.AddSubtask;
+using TaskMind.Application.Features.Tasks.Commands.DeleteTask;
 using TaskMind.Domain.Enums;
 using TaskMind.Infrastructure.Persistence;
 using TaskMind.Infrastructure.Services;
@@ -26,14 +27,14 @@ public class AssistantController(ApplicationDbContext db, ICurrentUserService us
     PlannerRateLimiter limiter) : ControllerBase
 {
     public record Send(Guid ClientMessageId, string Text, DateOnly? Date, string TimeZone, long? ReplyTo=null, Guid? ThreadId=null);
-    public record Selection(Guid[] ActionIds,string? Option=null);
-    private record SubtaskDraft(string Title);
+    public record Selection(Guid[] ActionIds,string? Option=null,int[]? SubtaskIndices=null);
+    private record SubtaskDraft(string Title,int? Minutes=null,string? Priority=null);
     private record Draft(string Kind, string? Title, DateOnly? Date, int? Minutes, string? Priority,
         int? Start, int? End, bool AllDay, Schedule.Intent? Move, DateOnly? SourceDate = null, SubtaskDraft[]? Subtasks = null, Guid? ExistingTaskId = null);
     private record Answer(string Text, Draft[]? Actions);
     private record Card(string Title, DateOnly? Date, int? Minutes = null, string? Priority = null,
         int? Start = null, int? End = null, bool AllDay = false, Schedule.Proposal? Schedule = null, string? From = null, Schedule.Batch? Batch = null,
-        Schedule.CapacityConflict? Conflict=null,List<Schedule.Batch>? Options=null,Schedule.Receipt? Receipt=null,bool Estimated=false,string? SourceKey=null, SubtaskDraft[]? Subtasks = null, Guid? ExistingTaskId = null);
+        Schedule.CapacityConflict? Conflict=null,List<Schedule.Batch>? Options=null,Schedule.Receipt? Receipt=null,bool Estimated=false,string? SourceKey=null, SubtaskDraft[]? Subtasks = null, Guid? ExistingTaskId = null,string? TaskStatus=null);
     private record Assessment(string Title,string Priority,int? Minutes,string? Question);
     public record TaskPreview(string Title,string? Description,int? Minutes);
     private record RefinedDraft(string Title,int? Minutes,string? Assumption);
@@ -130,10 +131,49 @@ public class AssistantController(ApplicationDbContext db, ICurrentUserService us
             await tx.CommitAsync(ct);
             return Ok(ViewTurn(confirmation));
         }
-        if (!ai.IsConfigured || ai.ProviderName == "mock") return StatusCode(503);
-        if (!limiter.CheckLimit(user.UserId, 5).Allowed) return StatusCode(429);
         var now = DateTimeOffset.UtcNow;
         var date = input.Date ?? DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(now, zone).DateTime);
+        var lookup=Regex.Match(input.Text.Trim(),
+            @"^(?:(?<ru>(?:какие|покажи|перечисли|есть ли)\s+(?:(?:есть|у меня|мои|ли)\s+)*задачи(?:\s+(?:есть|у меня|запланированы))*|список задач)|(?<uk>(?:які|покажи|перелічи)\s+(?:(?:є|у мене|мої)\s+)*завдання(?:\s+(?:є|у мене|заплановані))*|список завдань)|(?<en>(?:what(?: are)?|show|list)(?:\s+(?:me|my|the|are))*\s+tasks(?:\s+(?:do I have|are scheduled))?))\s+(?:(?:на|for)\s+)?(?<day>завтра|сьогодні|сегодня|tomorrow|today)[?!.]*$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        if(lookup.Success) {
+            var requestedDay=lookup.Groups["day"].Value.ToLowerInvariant() is "завтра" or "tomorrow" ? date.AddDays(1) : date;
+            var candidates=await db.Tasks.AsNoTracking().Where(t=>t.UserId==user.UserId && t.Status!=Domain.Enums.TaskStatus.Done &&
+                (t.PlannedDate==requestedDay || (t.PlannedDate==null && t.DueAt!=null)))
+                .OrderBy(t=>t.PlannedStart).ThenBy(t=>t.Title).Select(t=>new {t.Title,t.PlannedDate,t.DueAt}).ToListAsync(ct);
+            var titles=candidates.Where(t=>t.PlannedDate==requestedDay || (t.DueAt is {} due &&
+                DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(due,DateTimeKind.Utc),zone))==requestedDay))
+                .Select(t=>t.Title).ToList();
+            var reply=lookup.Groups["ru"].Success ? (titles.Count==0?"Незавершённых задач нет":"Незавершённые задачи") :
+                lookup.Groups["uk"].Success ? (titles.Count==0?"Незавершених завдань немає":"Незавершені завдання") :
+                (titles.Count==0?"No unfinished tasks":"Unfinished tasks");
+            var turnList=new AssistantTurn {ThreadId=threadId,UserId=user.UserId,ClientMessageId=input.ClientMessageId,
+                Text=input.Text.Trim(),TimeZone=input.TimeZone,PlanDate=requestedDay,
+                Reply=$"{reply} ({requestedDay:yyyy-MM-dd})"+(titles.Count==0?".":":\n• "+string.Join("\n• ",titles))};
+            db.AssistantTurns.Add(turnList);
+            await db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
+            return Ok(ViewTurn(turnList));
+        }
+        const string quoted = """(?:«(?<title>[^«»]{1,200})»|"(?<title>[^"]{1,200})"|„(?<title>[^„“]{1,200})“|“(?<title>[^“”]{1,200})”)""";
+        var deletion=Regex.Match(input.Text.Trim(),
+            @"^(?:удали\s+задач[уи]|видали\s+(?:завдання|задач[уі])|delete\s+(?:the\s+)?tasks?)\s+"+
+            quoted+@"(?:\s*(?:,|\bи\b|\bі\b|\band\b)\s*"+quoted+@"){0,11}[.!]?$",RegexOptions.IgnoreCase);
+        if (!deletion.Success) {
+            var plain=Regex.Match(input.Text.Trim(),@"^(?:удали задачу|видали завдання|delete (?:the )?task)\s+(?<title>[^\r\n]{1,200})$",RegexOptions.IgnoreCase);
+            if (plain.Success) {
+                var name=plain.Groups["title"].Value.Trim().ToLowerInvariant();
+                if(await db.Tasks.AnyAsync(t=>t.UserId==user.UserId && t.Title.Trim().ToLower()==name,ct)) deletion=plain;
+            }
+        }
+        if (!deletion.Success) {
+            if (!ai.IsConfigured || ai.ProviderName == "mock") return StatusCode(503);
+            var limit=limiter.CheckLimit(user.UserId, 5);
+            if (!limit.Allowed) {
+                Response.Headers.RetryAfter=limit.RetryAfterSeconds.ToString();
+                return Problem(statusCode:429,detail:$"Chat limit reached. Try again in {limit.RetryAfterSeconds} seconds.");
+            }
+        }
         var snapshot = await snapshots.BuildAsync(user.UserId, date, input.TimeZone, ct);
         if (snapshot.IsFailure) return BadRequest();
         var day = planner.Compute(snapshot.Value, now);
@@ -150,8 +190,13 @@ public class AssistantController(ApplicationDbContext db, ICurrentUserService us
         const string prompt = """
             You are TaskMind's planning chat. Reply in the user's language. Never claim that records were created or changed: actions need confirmation.
             Return JSON {"text":"short response or clarification","actions":[]}. Actions may be:
+            Questions asking which existing tasks are scheduled are read-only. List matching tasks from context in text
+            (or say none match) and return empty actions. Never turn a list of existing tasks into creation proposals.
             {"kind":"task","title":"...","date":"YYYY-MM-DD" or null,"minutes":number or null,"priority":"High|Medium|Low","subtasks":[{"title":"..."},{"title":"..."}]}
             {"kind":"add_subtasks","title":"exact existing task title","subtasks":[{"title":"..."},{"title":"..."}]}
+            For an explicit request to delete a named task, propose {"kind":"delete_task","title":"exact task title"}.
+            Deletion needs separate confirmation. Never say it was already deleted. Ask for the title if the target is unclear.
+            For each proposed subtask also supply minutes (estimated active work, 1–1440) and priority ("High", "Medium", or "Low").
             {"kind":"event","title":"...","date":"YYYY-MM-DD","start":minutes after midnight,"end":minutes after midnight,"allDay":false}
             {"kind":"move","move":{"kind":"schedule","taskTitle":"exact existing title","targetDate":"YYYY-MM-DD","start":minute or null,"meeting":null}}
             For "free up today", "полностью освободи сегодняшний день", or "move all tasks from a day", return exactly ONE
@@ -181,11 +226,20 @@ public class AssistantController(ApplicationDbContext db, ICurrentUserService us
         Answer? answer;
         var assessed=new Dictionary<int,Assessment>();
         try {
-            var result = await ai.CompleteJsonAsync(new(AiRequestKind.Suggestion,prompt+"\n"+PriorityGuide,context,context,HttpContext.TraceIdentifier),ct);
-            answer = JsonSerializer.Deserialize<Answer>(result.Text,Json);
+            if(deletion.Success) {
+                var items=deletion.Groups["title"].Captures.Select(c=>new Draft("delete_task",c.Value,null,null,null,null,null,false,null)).ToArray();
+                var reply=input.Text.TrimStart().StartsWith("удали",StringComparison.OrdinalIgnoreCase) ? "Проверь названия и подтверди удаление." :
+                    input.Text.TrimStart().StartsWith("видали",StringComparison.OrdinalIgnoreCase) ? "Перевір назви та підтвердь видалення." :
+                    "Review the task names and confirm deletion.";
+                answer=new Answer(reply,items);
+            } else {
+                var result = await ai.CompleteJsonAsync(new(AiRequestKind.Chat,prompt+"\n"+PriorityGuide,context,context,HttpContext.TraceIdentifier),ct);
+                answer = JsonSerializer.Deserialize<Answer>(result.Text,Json);
+            }
             if(answer!=null) {
                 var drafts=answer.Actions??[];
                 if(drafts.Length>12 || drafts.Any(d=>d==null)) return StatusCode(502);
+                if(drafts.Any(d=>d.Kind=="delete_task")) activities=null;
                 if(activities!=null) drafts=activities.Select(title=>{
                     var inferred=drafts.FirstOrDefault(d=>d.Kind=="task" && string.Equals(title,d.Title?.Trim(),StringComparison.OrdinalIgnoreCase));
                     return new Draft("task",title,sharedDate,null,inferred?.Priority,null,null,false,null);
@@ -203,6 +257,9 @@ public class AssistantController(ApplicationDbContext db, ICurrentUserService us
                 answer=answer with {Actions=drafts};
             }
         } catch (JsonException) { return StatusCode(502); }
+        catch (AiClientException ex) when(ex.Kind==AiErrorKind.RateLimited) {
+            return Problem(statusCode:429,detail:"The AI provider's request quota has been reached. Try again later.");
+        }
         catch (AiClientException ex) { return StatusCode(ex.Kind == AiErrorKind.Timeout ? 504 : ex.Kind == AiErrorKind.Unavailable ? 503 : 502); }
         if (string.IsNullOrWhiteSpace(answer?.Text) || answer.Text.Length > 6000 || answer.Actions?.Length > 12) return StatusCode(502);
         var turn = new AssistantTurn { ThreadId=threadId, UserId=user.UserId, ClientMessageId=input.ClientMessageId, Text=input.Text.Trim(), Reply=answer.Text, PlanDate=date, TimeZone=input.TimeZone };
@@ -226,18 +283,33 @@ public class AssistantController(ApplicationDbContext db, ICurrentUserService us
                 var old = tasks.FirstOrDefault(t=>t.Title == p.Slot?.Title);
                 var from = old?.PlannedDate is {} d ? $"{d:yyyy-MM-dd} {old.PlannedStart:HH\\:mm}" : null;
                 card = new(p.Slot?.Title ?? p.Meeting!.Title,p.Slot?.Date ?? p.Meeting!.Date,Start:p.Slot?.Start,End:p.Slot?.End,Schedule:p,From:from);
+            } else if (draft?.Kind == "delete_task") {
+                var title=draft.Title?.Trim().ToLowerInvariant();
+                var matches=await db.Tasks.Where(t=>t.UserId==user.UserId && t.Title.Trim().ToLower()==title)
+                    .OrderBy(t=>t.CreatedAt).ThenBy(t=>t.Id)
+                    .Select(t=>new {t.Id,t.Title,t.PlannedDate,t.DueAt,t.EstimatedTimeMinutes,t.Priority,t.Status}).ToListAsync(ct);
+                if(matches.Count==0) questions.Add($"Task not found: {draft.Title}. Please specify its exact title.");
+                foreach(var match in matches) {
+                    if(turn.Actions.Any(a=>a.Kind=="delete_task" && Data(a).ExistingTaskId==match.Id)) continue;
+                    var taskDate=match.PlannedDate??(match.DueAt is {} deadline
+                        ? DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(deadline,DateTimeKind.Utc),zone)) : (DateOnly?)null);
+                    var candidate=new Card(match.Title,taskDate,match.EstimatedTimeMinutes,match.Priority.ToString(),
+                        ExistingTaskId:match.Id,TaskStatus:match.Status.ToString());
+                    turn.Actions.Add(new(){Kind="delete_task",Payload=JsonSerializer.Serialize(candidate,Json)});
+                }
+                continue;
             } else if (draft?.Kind == "add_subtasks") {
                 if (string.IsNullOrWhiteSpace(draft?.Title) || draft.Subtasks == null || draft.Subtasks.Length == 0) return StatusCode(502);
                 var existing = tasks.FirstOrDefault(t => string.Equals(t.Title.Trim(), draft.Title.Trim(), StringComparison.OrdinalIgnoreCase));
                 if (existing == null) { turn.Reply = $"Task \"{draft.Title}\" not found."; continue; }
-                var subtasks = draft.Subtasks.Select(s => new SubtaskDraft(s.Title)).ToArray();
+                var subtasks = draft.Subtasks;
                 card = new(existing.Title, null, null, null, Estimated: false, SourceKey: null, Subtasks: subtasks, ExistingTaskId: existing.Id);
             } else {
                 if (string.IsNullOrWhiteSpace(draft?.Title) || draft.Title.Length > 200) return StatusCode(502);
                 if (draft.Kind == "task" && assessed.TryGetValue(index,out var a)) {
                     if(!string.IsNullOrWhiteSpace(a.Question)) { questions.Add($"{a.Title}: {a.Question}"); continue; }
                     var key=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(draft.Title.Trim().ToLowerInvariant())));
-                    var subtasks = draft.Subtasks?.Select(s => new SubtaskDraft(s.Title)).ToArray();
+                    var subtasks = draft.Subtasks;
                     card=new(a.Title.Trim(),sharedDate??draft.Date,draft.Minutes??a.Minutes,a.Priority,Estimated:draft.Minutes==null,SourceKey:key, Subtasks:subtasks);
                 }
                 else if (draft.Kind == "event" && draft.Date.HasValue && (draft.AllDay ||
@@ -247,7 +319,7 @@ public class AssistantController(ApplicationDbContext db, ICurrentUserService us
             }
             // Models sometimes repeat previously offered cards alongside an answer to a clarification.
             // Separate genuine events on the same date by their start and end times.
-            var alreadyOffered = draft.Kind is not ("move" or "moveAll") && history.SelectMany(t=>t.Actions).Concat(turn.Actions)
+            var alreadyOffered = draft.Kind is not ("move" or "moveAll" or "delete_task") && history.SelectMany(t=>t.Actions).Concat(turn.Actions)
                 .Where(a=>a.Kind==draft.Kind && a.Status!="dismissed").Select(Data).Any(c=>
                     (string.Equals(c.Title.Trim(),card.Title.Trim(),StringComparison.OrdinalIgnoreCase) ||
                      string.Equals(c.Title.Trim(),draft.Title?.Trim(),StringComparison.OrdinalIgnoreCase) ||
@@ -275,11 +347,14 @@ public class AssistantController(ApplicationDbContext db, ICurrentUserService us
     [HttpPost("actions/apply")]
     public async Task<IActionResult> Apply(Selection input, CancellationToken ct)
     {
-        if (input.ActionIds is not {Length: >0 and <=12}) return BadRequest();
+        if (input.ActionIds is not {Length: >0}) return BadRequest();
         await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable,ct);
         var ids=input.ActionIds.Distinct().ToArray();
         var actions = await db.AssistantActions.Include(a=>a.Turn).Where(a=>a.Turn.UserId==user.UserId && ids.Contains(a.Id)).ToListAsync(ct);
         if (actions.Count!=ids.Length) return NotFound();
+        if (input.ActionIds.Length>12 && (actions.Any(a=>a.Kind!="delete_task") || actions.Select(a=>a.TurnId).Distinct().Count()!=1)) return BadRequest();
+        if (input.SubtaskIndices is {} indices && (actions.Count!=1 || actions[0].Kind!="add_subtasks" ||
+            indices.Length==0 || indices.Distinct().Count()!=indices.Length)) return BadRequest();
         if (actions.Any(a=>a.Status=="dismissed")) return Conflict();
         try {
             foreach (var a in actions.Where(a=>a.Status=="proposed")) {
@@ -296,8 +371,18 @@ public class AssistantController(ApplicationDbContext db, ICurrentUserService us
                 } else if (a.Kind=="move") {
                     a.EventId=await scheduling.Apply(c.Schedule!,ct);
                     a.TaskId=c.Schedule!.Slot?.TaskId;
+                } else if (a.Kind=="delete_task") {
+                    if(c.ExistingTaskId is not {} target || !await db.Tasks.AnyAsync(t=>
+                        t.Id==target && t.UserId==user.UserId && t.Title==c.Title,ct)) return Conflict();
+                    var deleted=await mediator.Send(new DeleteTaskCommand(target),ct);
+                    if(deleted.IsFailure) return Conflict();
                 } else if (a.Kind=="add_subtasks") {
                     if (c.ExistingTaskId == null) return BadRequest();
+                    if (input.SubtaskIndices is {} selected) {
+                        if (c.Subtasks is not {} proposed || selected.Any(i=>i<0 || i>=proposed.Length)) return BadRequest();
+                        c=c with { Subtasks=selected.Order().Select(i=>proposed[i]).ToArray() };
+                        a.Payload=JsonSerializer.Serialize(c,Json);
+                    }
                     foreach (var subtask in c.Subtasks ?? Array.Empty<SubtaskDraft>()) {
                         if (!string.IsNullOrWhiteSpace(subtask.Title)) {
                             var subResult = await mediator.Send(new AddSubtaskCommand(c.ExistingTaskId.Value, new() { Title = subtask.Title.Trim() }), ct);
@@ -359,7 +444,7 @@ public class AssistantController(ApplicationDbContext db, ICurrentUserService us
     }
 
     private async Task<Dictionary<int,Assessment>?> Assess(string query,CancellationToken ct) {
-        var result=await ai.CompleteJsonAsync(new(AiRequestKind.Suggestion,PriorityGuide+"\n"+"""
+        var result=await ai.CompleteJsonAsync(new(AiRequestKind.Chat,PriorityGuide+"\n"+"""
             Return ONLY a JSON object keyed by each item's numeric index. Values: {"title":"...","priority":"Medium","minutes":45,"question":null}.
             Write each title in the user's language as a concise, capitalized, professional action. Remove profanity, insults and slang;
             preserve the intended action, people, objects and proper names. Do not turn the task into research or preparation unless asked.
