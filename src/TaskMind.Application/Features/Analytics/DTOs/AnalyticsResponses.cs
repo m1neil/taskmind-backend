@@ -48,6 +48,8 @@ public class AnalyticsOverviewSummary
 {
     public int CreatedTasks { get; set; }
     public int CompletedCreatedTasks { get; set; }
+    public int TrackedTasks { get; set; }
+    public int CompletedTrackedTasks { get; set; }
     public double? CompletionRate { get; set; }
     public int CompletedTasks { get; set; }
     public int? AverageEstimatedMinutes { get; set; }

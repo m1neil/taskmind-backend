@@ -75,9 +75,18 @@ public sealed class GetAnalyticsOverviewQueryHandler
             userId, nowUtc, cancellationToken);
 
         var completedCreated = createdTasks.Count(t => t.Status == TaskStatus.Done);
-        var completionRate = createdTasks.Count == 0
+
+        // A task finished this week may have been created earlier. Count every
+        // task that was created or completed in the window so finishing an older
+        // task still contributes to the completion rate.
+        var trackedTasks = completedTasks
+            .Concat(createdTasks)
+            .DistinctBy(t => t.Id)
+            .ToList();
+        var completedTracked = trackedTasks.Count(t => t.Status == TaskStatus.Done);
+        var completionRate = trackedTasks.Count == 0
             ? (double?)null
-            : Math.Round(100.0 * completedCreated / createdTasks.Count, 1);
+            : Math.Round(100.0 * completedTracked / trackedTasks.Count, 1);
 
         var tasksWithEstimate = completedTasks
             .Where(t => t.EstimatedTimeMinutes is > 0)
@@ -100,6 +109,8 @@ public sealed class GetAnalyticsOverviewQueryHandler
             {
                 CreatedTasks = createdTasks.Count,
                 CompletedCreatedTasks = completedCreated,
+                TrackedTasks = trackedTasks.Count,
+                CompletedTrackedTasks = completedTracked,
                 CompletionRate = completionRate,
                 CompletedTasks = completedTasks.Count,
                 AverageEstimatedMinutes = averageEstimate,
