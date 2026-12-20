@@ -186,7 +186,7 @@ public class AssistantController(ApplicationDbContext db, ICurrentUserService us
             upcomingWeek=Enumerable.Range(0,7).Select(i=>new {weekday=date.AddDays(i).DayOfWeek.ToString(),date=date.AddDays(i)}), input.TimeZone,
             previousTurns=history.AsEnumerable().Reverse().Select(t=>new {user=t.Text,assistant=t.Reply,
                 existingCards=t.Actions.Select(a=>new {a.Kind,a.Status,card=Data(a)})}),
-            tasks, day.Metrics, blocks=day.Blocks.Select(b=>new {b.Title,b.StartMinute,b.EndMinute}), latestUserMessage=input.Text },Json);
+            tasks, day.Metrics, blocks=day.Blocks.Select(b=>new {kind=b.Kind.ToString(),b.Title,b.StartMinute,b.EndMinute}), latestUserMessage=input.Text },Json);
         const string prompt = """
             You are TaskMind's planning chat. Reply in the user's language. Never claim that records were created or changed: actions need confirmation.
             Return JSON {"text":"short response or clarification","actions":[]}. Actions may be:
@@ -199,6 +199,8 @@ public class AssistantController(ApplicationDbContext db, ICurrentUserService us
             For each proposed subtask also supply minutes (estimated active work, 1–1440) and priority ("High", "Medium", or "Low").
             {"kind":"event","title":"...","date":"YYYY-MM-DD","start":minutes after midnight,"end":minutes after midnight,"allDay":false}
             {"kind":"move","move":{"kind":"schedule","taskTitle":"exact existing title","targetDate":"YYYY-MM-DD","start":minute or null,"meeting":null}}
+            For an existing calendar event use one move with move.eventTitle, move.start, move.targetDate and null taskTitle and meeting.
+            Supply move.sourceStart only when the user specifies its current time. Never emit an event creation for an event move.
             To move a named task and shift the other tasks later, emit ONE move with shiftOthers:true inside move.
             For "free up today", "полностью освободи сегодняшний день", or "move all tasks from a day", return exactly ONE
             {"kind":"moveAll","sourceDate":"YYYY-MM-DD","date":null}. Do NOT enumerate tasks, pick times, or decide capacity.
@@ -279,7 +281,10 @@ public class AssistantController(ApplicationDbContext db, ICurrentUserService us
                 } else if(result.Batch is {} batch) card=new($"Move {batch.Slots.Count} tasks",batch.Slots[0].Date,Batch:batch);
                 else continue;
             } else if (draft?.Kind == "move" && draft.Move?.Kind == "schedule") {
-                var resolved = await scheduling.Resolve(date,input.TimeZone,zone,draft.Move,ct);
+                var move=draft.Move;
+                if(move is {TaskTitle:null,EventTitle:null,Meeting:{} m} && Schedule.RequestsMove(input.Text))
+                    move=move with {EventTitle=m.Title,TargetDate=m.Date,Start=m.Start,Meeting=null};
+                var resolved = await scheduling.Resolve(date,input.TimeZone,zone,move,ct);
                 if (resolved.Proposal is not {} p) { turn.Reply = resolved.Summary ?? "Please clarify the task or time."; continue; }
                 if (resolved.Summary is {} suggestion) turn.Reply = suggestion;
                 var old = tasks.FirstOrDefault(t=>t.Title == p.Slot?.Title);
@@ -313,6 +318,14 @@ public class AssistantController(ApplicationDbContext db, ICurrentUserService us
                     var key=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(draft.Title.Trim().ToLowerInvariant())));
                     var subtasks = draft.Subtasks;
                     card=new(a.Title.Trim(),sharedDate??draft.Date,draft.Minutes??a.Minutes,a.Priority,Estimated:draft.Minutes==null,SourceKey:key, Subtasks:subtasks);
+                }
+                else if (draft.Kind=="event" && Schedule.RequestsMove(input.Text)) {
+                    var resolved=await scheduling.Resolve(date,input.TimeZone,zone,
+                        new("schedule",null,draft.Date,draft.Start,null,null,EventTitle:draft.Title),ct);
+                    if(resolved.Proposal?.Meeting is not {} moved) {turn.Reply=resolved.Summary??"Which existing event should move?";continue;}
+                    var moveCard=new Card(moved.Title,moved.Date,Start:moved.Start,End:moved.End,Schedule:resolved.Proposal);
+                    turn.Actions.Add(new(){Kind="move",Payload=JsonSerializer.Serialize(moveCard,Json)});
+                    continue;
                 }
                 else if (draft.Kind == "event" && draft.Date.HasValue && (draft.AllDay ||
                     draft.Start is >=0 and <1440 && draft.End is >0 and <1440 && draft.End > draft.Start))
@@ -377,7 +390,7 @@ public class AssistantController(ApplicationDbContext db, ICurrentUserService us
                     if(chosen==null) return BadRequest();
                     a.EventId=await scheduling.Apply(chosen,ct);
                     a.TaskId=chosen.Slot?.TaskId;
-                    a.Payload=JsonSerializer.Serialize(c with {Schedule=chosen,Alternative=null,Start=chosen.Slot?.Start,End=chosen.Slot?.End},Json);
+                    a.Payload=JsonSerializer.Serialize(c with {Schedule=chosen,Alternative=null,Start=chosen.Slot?.Start??chosen.Meeting?.Start,End=chosen.Slot?.End??chosen.Meeting?.End},Json);
                 } else if (a.Kind=="delete_task") {
                     if(c.ExistingTaskId is not {} target || !await db.Tasks.AnyAsync(t=>
                         t.Id==target && t.UserId==user.UserId && t.Title==c.Title,ct)) return Conflict();
